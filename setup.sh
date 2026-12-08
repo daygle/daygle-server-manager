@@ -61,6 +61,10 @@ else
     # Replace the placeholder in the conf file
     sed -i "s/replace-with-long-random-secret/${SECRET}/" daygle_server_manager.conf
 
+    # Separate key for encrypting stored credentials at rest
+    ENCRYPTION_KEY=$(generate_password 32)
+    sed -i "s/replace-with-encryption-key/${ENCRYPTION_KEY}/" daygle_server_manager.conf
+
     # Choose a DB password and keep DATABASE_URL + POSTGRES_PASSWORD in sync.
     DEFAULT_DB_PASSWORD=$(generate_password 16)
     DB_PASSWORD="${DB_PASSWORD:-}"
@@ -98,7 +102,7 @@ else
     set_or_add_conf_value "POSTGRES_PASSWORD" "$DB_PASSWORD"
     set_or_add_conf_value "DATABASE_URL" "$DB_URL"
 
-    echo -e "${GREEN}Created daygle_server_manager.conf with a generated session secret.${NC}"
+    echo -e "${GREEN}Created daygle_server_manager.conf with generated session and encryption keys.${NC}"
 fi
 
 # For existing conf files, ensure POSTGRES_PASSWORD matches DATABASE_URL.

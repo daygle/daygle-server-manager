@@ -4,6 +4,8 @@ from pathlib import Path
 
 DEFAULTS = {
     "SESSION_SECRET": "change-me-in-production",
+    "ENCRYPTION_KEY": "",
+    "SESSION_COOKIE_SECURE": "true",
     "DATABASE_URL": "postgresql+psycopg2://daygle_server_manager:change_me@db:5432/daygle_server_manager",
     "SMTP_HOST": "localhost",
     "SMTP_PORT": "25",
