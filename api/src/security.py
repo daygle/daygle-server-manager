@@ -13,4 +13,8 @@ def hash_password(password: str) -> str:
 
 
 def verify_password(password: str, password_hash: str) -> bool:
-    return pwd_context.verify(password, password_hash)
+    try:
+        return pwd_context.verify(password, password_hash)
+    except (TypeError, ValueError):
+        # A corrupt or unsupported stored hash must fail closed, not crash login.
+        return False

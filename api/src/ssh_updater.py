@@ -16,6 +16,7 @@ SSH_CONNECT_TIMEOUT_SECONDS = 30
 REMOTE_COMMAND_TIMEOUT_SECONDS = 1800
 
 REDACTION_PLACEHOLDER = "[REDACTED]"
+STOP_CHECK_INTERVAL_SECONDS = 2.0
 
 
 def redact_secrets(text: str, secrets: list[str | None]) -> str:
@@ -26,7 +27,8 @@ def redact_secrets(text: str, secrets: list[str | None]) -> str:
     return redacted
 
 
-def clean_command_output(package_manager: str, output: str) -> str:
+def clean_command_output(output: str) -> str:
+    """Normalise command output and drop redaction-only lines."""
     normalized_output = output.replace("\r", "\n")
 
     cleaned_lines: list[str] = []
@@ -42,20 +44,13 @@ def clean_command_output(package_manager: str, output: str) -> str:
             previous_blank = True
             continue
 
-        if should_skip_output_line(package_manager, stripped):
+        if stripped == REDACTION_PLACEHOLDER:
             continue
 
         cleaned_lines.append(line)
         previous_blank = False
 
     return "\n".join(cleaned_lines).strip()
-
-
-def should_skip_output_line(package_manager: str, line: str) -> bool:
-    if line == REDACTION_PLACEHOLDER:
-        return True
-
-    return False
 
 
 def detect_package_manager(client: paramiko.SSHClient) -> str:
@@ -159,6 +154,7 @@ def run_remote_command(
     stderr_chunks: list[str] = []
     channel = stdout.channel
     deadline = monotonic() + timeout_seconds
+    last_stop_check = 0.0
 
     while True:
         while channel.recv_ready():
@@ -166,15 +162,19 @@ def run_remote_command(
         while channel.recv_stderr_ready():
             stderr_chunks.append(channel.recv_stderr(4096).decode("utf-8", errors="replace"))
 
-        if stop_requested_fn and stop_requested_fn():
-            channel.close()
-            combined = "".join(stdout_chunks)
-            err = "".join(stderr_chunks)
-            if err:
-                combined = f"{combined}\n\n[stderr]\n{err}".strip()
-            stop_message = "Job stop requested by user."
-            combined = f"{stop_message}\n\n{combined}".strip()
-            return -2, combined, False
+        # Checking the stop flag queries the database, so poll it at most once
+        # per STOP_CHECK_INTERVAL_SECONDS instead of on every loop iteration.
+        if stop_requested_fn and monotonic() - last_stop_check >= STOP_CHECK_INTERVAL_SECONDS:
+            last_stop_check = monotonic()
+            if stop_requested_fn():
+                channel.close()
+                combined = "".join(stdout_chunks)
+                err = "".join(stderr_chunks)
+                if err:
+                    combined = f"{combined}\n\n[stderr]\n{err}".strip()
+                stop_message = "Job stop requested by user."
+                combined = f"{stop_message}\n\n{combined}".strip()
+                return -2, combined, False
 
         if channel.exit_status_ready():
             break
@@ -444,6 +444,8 @@ def run_check_job(
             "timeout": connect_timeout_seconds,
             "banner_timeout": connect_timeout_seconds,
             "auth_timeout": connect_timeout_seconds,
+            "allow_agent": False,
+            "look_for_keys": False,
         }
 
         if server.auth_method == "password":
@@ -522,7 +524,7 @@ def run_check_job(
                 + "\n\n[steps]\n"
                 + "\n".join(step_logs)
                 + "\n\n[command-output]\n"
-                + (clean_command_output(package_manager, output) or "No relevant command output.")
+                + (clean_command_output(output) or "No relevant command output.")
             ).strip()
             job.status = "skipped"
             job.output = output_with_steps
@@ -547,7 +549,7 @@ def run_check_job(
         else:
             step_logs.append(f"[{datetime.utcnow().isoformat()}] {summary}")
 
-        cleaned_output = clean_command_output(package_manager, output)
+        cleaned_output = clean_command_output(output)
         output_with_steps = (
             "[summary]\n"
             + summary
@@ -626,6 +628,8 @@ def run_update_job(
             "timeout": connect_timeout_seconds,
             "banner_timeout": connect_timeout_seconds,
             "auth_timeout": connect_timeout_seconds,
+            "allow_agent": False,
+            "look_for_keys": False,
         }
 
         if server.auth_method == "password":
@@ -706,7 +710,7 @@ def run_update_job(
                 + "\n\n[steps]\n"
                 + "\n".join(step_logs)
                 + "\n\n[command-output]\n"
-                + (clean_command_output(package_manager, output) or "No relevant command output.")
+                + (clean_command_output(output) or "No relevant command output.")
             ).strip()
             job.status = "skipped"
             job.output = output_with_steps
@@ -745,7 +749,7 @@ def run_update_job(
                         send_email=True,
                     )
 
-        cleaned_output = clean_command_output(package_manager, output)
+        cleaned_output = clean_command_output(output)
 
         # Common lock wording for apt/dpkg. Keep message concise and actionable.
         lock_hint = ""

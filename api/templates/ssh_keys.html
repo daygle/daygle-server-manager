@@ -321,7 +321,7 @@ function addKeyRow(key) {
     <td><strong>${escHtml(key.name)}</strong></td>
     <td><span class="badge badge-info">${escHtml(key.key_type)}</span></td>
     <td><code class="key-preview">${preview}</code></td>
-    <td class="hide-mobile"><small>${formatDateForUi(key.created_at)}</small></td>
+    <td class="hide-mobile"><small>${escHtml(formatDateForUi(key.created_at))}</small></td>
     <td>
       <div class="flex-gap-8">
         <button type="button" class="btn btn-primary btn-sm btn-icon-only" data-copy-key="${key.id}" title="Copy public key">

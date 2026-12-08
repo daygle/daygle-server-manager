@@ -26,9 +26,14 @@
         </div>
       </div>
       <div class="form-group mb-0">
-        <label for="server_status_auto_check_interval" class="form-label">Frequency (cron style)</label>
-        <input id="server_status_auto_check_interval" type="text" class="form-control" value="*/1 * * * *" placeholder="*/5 * * * *" spellcheck="false" autocomplete="off" />
-        <small class="form-text">Enter a 5-field cron expression (minute hour day-of-month month day-of-week), e.g. <code>*/5 * * * *</code> or <code>0 * * * *</code>.</small>
+        <label for="server_status_auto_check_interval" class="form-label">Check frequency</label>
+        <select id="server_status_auto_check_interval" class="form-select">
+          <option value="30">Every 30 seconds</option>
+          <option value="60" selected>Every minute</option>
+          <option value="300">Every 5 minutes</option>
+          <option value="600">Every 10 minutes</option>
+        </select>
+        <small class="form-text">How often this browser refreshes server status while the page is open.</small>
       </div>
     </div>
     <p class="text-secondary" id="server_status_last_updated">
