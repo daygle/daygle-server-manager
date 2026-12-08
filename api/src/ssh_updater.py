@@ -70,8 +70,14 @@ def load_private_key_for_ssh(private_key_pem: str) -> paramiko.PKey:
         paramiko.Ed25519Key,
         paramiko.RSAKey,
         paramiko.ECDSAKey,
-        paramiko.DSSKey,
     ]
+    # Paramiko 5 dropped DSS key support. Look the loader up instead of touching
+    # the attribute directly: the missing name raised AttributeError on every
+    # call and broke all key-based SSH authentication.
+    dss_key = getattr(paramiko, "DSSKey", None)
+    if dss_key is not None:
+        key_loaders.append(dss_key)
+
     for loader in key_loaders:
         try:
             return loader.from_private_key(io.StringIO(private_key_pem))
