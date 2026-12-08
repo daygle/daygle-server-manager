@@ -65,6 +65,9 @@ let selectedJobId = null;
 let syncJobsLiveRefreshState = null;
 let serverStatusAutoCheckTimerId = null;
 let serverStatusAutoCheckInFlight = false;
+// Tracks whether the displayed interval came from the server or the user, so a
+// stale fallback value is never written back over the persisted one.
+let serverStatusIntervalKnown = false;
 const SERVER_STATUS_AUTO_CHECK_ENABLED_KEY = "serverStatusAutoCheckEnabled";
 const SERVER_STATUS_AUTO_CHECK_INTERVAL_KEY = "serverStatusAutoCheckInterval";
 // The server only persists these intervals, so the UI must offer exactly these.
@@ -96,7 +99,9 @@ function getLocalServerStatusPreferences() {
 
 function setLocalServerStatusPreferences(enabled, interval) {
   try {
-    localStorage.setItem(SERVER_STATUS_AUTO_CHECK_ENABLED_KEY, String(Boolean(enabled)));
+    if (enabled != null) {
+      localStorage.setItem(SERVER_STATUS_AUTO_CHECK_ENABLED_KEY, String(Boolean(enabled)));
+    }
     if (interval != null) {
       localStorage.setItem(SERVER_STATUS_AUTO_CHECK_INTERVAL_KEY, String(interval));
     }
@@ -105,20 +110,29 @@ function setLocalServerStatusPreferences(enabled, interval) {
   }
 }
 
+// Only the fields passed in are sent, so changing one preference never rewrites the other.
 async function persistServerStatusPreferences(enabled, interval, { showFeedback = true } = {}) {
-  const intervalSeconds = normalizeServerStatusAutoCheckIntervalValue(interval);
-  if (!intervalSeconds) {
-    if (showFeedback) {
-      notify("Choose a supported check frequency: 30 seconds, 1 minute, 5 minutes, or 10 minutes.", "error");
+  const params = new URLSearchParams();
+  if (enabled != null) {
+    params.set("enabled", String(Boolean(enabled)));
+  }
+  let intervalSeconds = null;
+  if (interval != null) {
+    intervalSeconds = normalizeServerStatusAutoCheckIntervalValue(interval);
+    if (!intervalSeconds) {
+      if (showFeedback) {
+        notify("Choose a supported check frequency: 30 seconds, 1 minute, 5 minutes, or 10 minutes.", "error");
+      }
+      return;
     }
+    params.set("interval_seconds", String(intervalSeconds));
+  }
+  if (!params.toString()) {
     return;
   }
   setLocalServerStatusPreferences(enabled, intervalSeconds);
   try {
-    const response = await fetch(
-      `/api/server-status/preferences?enabled=${encodeURIComponent(String(Boolean(enabled)))}&interval_seconds=${encodeURIComponent(String(intervalSeconds))}`,
-      { method: "POST" }
-    );
+    const response = await fetch(`/api/server-status/preferences?${params.toString()}`, { method: "POST" });
     if (!response.ok) {
       throw new Error("Server preference save failed");
     }
@@ -156,6 +170,7 @@ async function loadServerStatusPreferences() {
       || SERVER_STATUS_AUTO_CHECK_DEFAULT_INTERVAL_SECONDS;
     serverStatusAutoCheckInterval.value = String(intervalValue);
     serverStatusAutoCheckToggle.checked = data.enabled === true;
+    serverStatusIntervalKnown = true;
     setLocalServerStatusPreferences(serverStatusAutoCheckToggle.checked, serverStatusAutoCheckInterval.value);
   } catch (error) {
     // Keep local fallback if preferences endpoint is unreachable.
@@ -856,7 +871,9 @@ refreshAllServerStatusBtn?.addEventListener("click", async () => {
 
 if (serverStatusAutoCheckToggle && serverStatusAutoCheckInterval) {
   serverStatusAutoCheckToggle.addEventListener("change", () => {
-    void persistServerStatusPreferences(serverStatusAutoCheckToggle.checked, serverStatusAutoCheckInterval.value, { showFeedback: true });
+    // Enabling or disabling must not rewrite an interval this page never loaded.
+    const interval = serverStatusIntervalKnown ? serverStatusAutoCheckInterval.value : null;
+    void persistServerStatusPreferences(serverStatusAutoCheckToggle.checked, interval, { showFeedback: true });
     applyServerStatusAutoCheckState();
   });
 
@@ -868,7 +885,8 @@ if (serverStatusAutoCheckToggle && serverStatusAutoCheckInterval) {
     } else {
       serverStatusAutoCheckInterval.value = String(normalized);
     }
-    void persistServerStatusPreferences(serverStatusAutoCheckToggle.checked, serverStatusAutoCheckInterval.value, { showFeedback: true });
+    serverStatusIntervalKnown = true;
+    void persistServerStatusPreferences(null, serverStatusAutoCheckInterval.value, { showFeedback: true });
     applyServerStatusAutoCheckState();
   });
 

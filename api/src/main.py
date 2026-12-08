@@ -4007,19 +4007,26 @@ def get_server_status_preferences(request: Request, db: Session = Depends(get_db
 @app.post("/api/server-status/preferences")
 def update_server_status_preferences(
     request: Request,
-    enabled: bool = Query(...),
-    interval_seconds: int = Query(SERVER_STATUS_AUTO_CHECK_DEFAULT_INTERVAL_SECONDS),
+    enabled: bool | None = Query(None),
+    interval_seconds: int | None = Query(None),
     db: Session = Depends(get_db),
 ):
+    # Each field is optional so clients can update just the one they changed;
+    # re-sending a value the client never received could overwrite it.
     current_user = require_api_user(request, db)
-    normalized_interval = normalize_server_status_auto_check_interval(interval_seconds)
-    if normalized_interval is None:
-        raise HTTPException(status_code=400, detail="Invalid auto-check interval.")
+    current_enabled, current_interval = get_server_status_auto_check_preferences(db, current_user.id)
+
+    if interval_seconds is None:
+        normalized_interval = current_interval
+    else:
+        normalized_interval = normalize_server_status_auto_check_interval(interval_seconds)
+        if normalized_interval is None:
+            raise HTTPException(status_code=400, detail="Invalid auto-check interval.")
 
     persisted_enabled, persisted_interval = set_server_status_auto_check_preferences(
         db,
         current_user.id,
-        enabled=bool(enabled),
+        enabled=current_enabled if enabled is None else bool(enabled),
         interval_seconds=normalized_interval,
     )
     return {
