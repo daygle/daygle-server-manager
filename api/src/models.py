@@ -1,10 +1,30 @@
 import json
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, TypeDecorator, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
+from .crypto import decrypt_secret, encrypt_secret
 from .database import Base
+
+
+class EncryptedText(TypeDecorator):
+    """Transparently encrypt a column value at rest.
+
+    Values are decrypted on load and encrypted on write, so every read/write
+    path (API handlers, SSH jobs, templates) keeps working with plaintext.
+    ``deferred=True`` on the columns below keeps a decryption failure confined
+    to the code that actually uses the credential.
+    """
+
+    impl = Text
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        return encrypt_secret(value)
+
+    def process_result_value(self, value, dialect):
+        return decrypt_secret(value)
 
 
 class User(Base):
@@ -32,7 +52,7 @@ class SSHKey(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     name: Mapped[str] = mapped_column(String(120), nullable=False, unique=True)
-    private_key: Mapped[str] = mapped_column(Text, nullable=False)
+    private_key: Mapped[str] = mapped_column(EncryptedText(), nullable=False, deferred=True)
     public_key: Mapped[str] = mapped_column(Text, nullable=False)
     key_type: Mapped[str] = mapped_column(String(20), nullable=False, default="ed25519")
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=datetime.utcnow)
@@ -49,9 +69,9 @@ class Server(Base):
     port: Mapped[int] = mapped_column(Integer, nullable=False, default=22)
     username: Mapped[str] = mapped_column(String(120), nullable=False)
     auth_method: Mapped[str] = mapped_column(String(20), nullable=False, default="key")
-    password: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    password: Mapped[str | None] = mapped_column(EncryptedText(), nullable=True, deferred=True)
     ssh_key_id: Mapped[int | None] = mapped_column(ForeignKey("ssh_keys.id"), nullable=True)
-    sudo_password: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    sudo_password: Mapped[str | None] = mapped_column(EncryptedText(), nullable=True, deferred=True)
     last_health_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
     last_health_check_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     last_health_message: Mapped[str | None] = mapped_column(String(255), nullable=True)

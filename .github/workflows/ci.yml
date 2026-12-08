@@ -29,10 +29,28 @@ jobs:
       # Scoped to pyflakes (F) + syntax (E9) correctness rules: catches undefined
       # names, unused imports/variables, and bad f-strings without style noise.
       - name: Ruff (correctness rules)
-        run: ruff check --select F,E9 api/src worker/src
+        run: ruff check --select F,E9 api/src api/tests worker/src
 
       - name: Byte-compile all sources
         run: python -m compileall -q api/src worker/src
+
+  tests:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Test dependencies on top of the runtime requirements; the suite uses an
+      # in-process SQLite database, so no PostgreSQL service is required.
+      - name: Install dependencies
+        run: pip install -r api/requirements-dev.txt
+
+      - name: Run tests
+        run: pytest -q api/tests
 
   docker-build:
     name: Docker build

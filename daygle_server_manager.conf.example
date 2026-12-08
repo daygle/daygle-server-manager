@@ -6,6 +6,19 @@
 # to start while this is left at the placeholder below. ./setup.sh fills this
 # in automatically, or generate one with: openssl rand -hex 32
 SESSION_SECRET=replace-with-long-random-secret
+
+# Optional key used to encrypt server passwords, sudo passwords, SSH private
+# keys and the SMTP password at rest (AES via Fernet). setup.sh fills this in
+# for new installations; when it is empty a key is derived from
+# SESSION_SECRET, so existing installations keep working. Changing this value
+# (or SESSION_SECRET while it is empty) makes stored credentials unreadable and
+# they must be entered again. Generate one with: openssl rand -hex 32
+ENCRYPTION_KEY=replace-with-encryption-key
+
+# Session cookies are marked Secure (HTTPS only) by default. Set this to false
+# only when the UI is served over plain HTTP, e.g. http://localhost:8000.
+SESSION_COOKIE_SECURE=true
+
 POSTGRES_PASSWORD=replace-with-db-password
 DATABASE_URL=postgresql+psycopg2://daygle_server_manager:change_me@db:5432/daygle_server_manager
 

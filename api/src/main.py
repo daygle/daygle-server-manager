@@ -24,6 +24,7 @@ from sqlalchemy.orm import Session
 from starlette.middleware.sessions import SessionMiddleware
 
 from .config import get_setting
+from .crypto import decrypt_secret, encrypt_secret, is_encrypted, validate_key_configuration
 from .database import Base, SessionLocal, engine, get_db
 from .models import Alert, AppSetting, AuditLog, SSHKey, Server, UpdateJob, UpdateSchedule, User
 from .schemas import (
@@ -66,7 +67,25 @@ def load_session_secret() -> str:
     return secret
 
 
+def load_session_cookie_secure() -> bool:
+    """Whether the session cookie is marked Secure (HTTPS-only).
+
+    Secure is the default; plain-HTTP deployments such as the documented
+    ``http://localhost:8000`` stack must set ``SESSION_COOKIE_SECURE=false`` or
+    the browser will refuse to send the session cookie.
+    """
+    raw = get_setting("SESSION_COOKIE_SECURE", "true")
+    secure = str(raw).strip().lower() not in {"0", "false", "no", "off"}
+    if not secure:
+        print(
+            "[config] SESSION_COOKIE_SECURE=false: session cookies will be sent over "
+            "plain HTTP. Enable HTTPS and set it back to true when possible."
+        )
+    return secure
+
+
 SESSION_SECRET = load_session_secret()
+SESSION_COOKIE_SECURE = load_session_cookie_secure()
 
 app = FastAPI(title="Daygle Server Manager", version="0.1.0")
 
@@ -75,6 +94,7 @@ app.add_middleware(
     secret_key=SESSION_SECRET,
     max_age=60 * 60 * 24 * 30,
     same_site="lax",
+    https_only=SESSION_COOKIE_SECURE,
 )
 
 SAFE_HTTP_METHODS = {"GET", "HEAD", "OPTIONS", "TRACE"}
@@ -202,10 +222,12 @@ TIMEZONE_OPTION_KEYS = {value for value, _ in TIMEZONE_OPTIONS}
 
 @app.on_event("startup")
 def on_startup() -> None:
+    validate_key_configuration()
     Base.metadata.create_all(bind=engine)
     ensure_schema_columns()
     db = SessionLocal()
     try:
+        encrypt_legacy_credentials(db)
         app.state.date_format = get_date_format_setting(db)
         app.state.timezone = get_timezone_setting(db)
         app.state.default_theme = get_default_theme_setting(db)
@@ -242,6 +264,10 @@ def ensure_schema_columns() -> None:
         "ALTER TABLE update_schedules ADD COLUMN IF NOT EXISTS cron_expression VARCHAR(120)",
         "ALTER TABLE update_schedules ADD COLUMN IF NOT EXISTS timezone VARCHAR(64)",
         "ALTER TABLE update_jobs ALTER COLUMN command TYPE TEXT",
+        # Credentials are stored as ciphertext now, which is longer than the
+        # original VARCHAR(255) columns allowed.
+        "ALTER TABLE servers ALTER COLUMN password TYPE TEXT",
+        "ALTER TABLE servers ALTER COLUMN sudo_password TYPE TEXT",
         "ALTER TABLE update_jobs ADD COLUMN IF NOT EXISTS summary VARCHAR(255)",
         "ALTER TABLE update_jobs ADD COLUMN IF NOT EXISTS job_type VARCHAR(20) DEFAULT 'manual'",
         "ALTER TABLE update_jobs ADD COLUMN IF NOT EXISTS schedule_id INTEGER",
@@ -287,6 +313,48 @@ def ensure_schema_columns() -> None:
     with engine.begin() as conn:
         for statement in statements:
             conn.execute(text(statement))
+
+
+def encrypt_legacy_credentials(db: Session) -> None:
+    """Encrypt credentials that were saved before encryption at rest existed.
+
+    Rows are inspected through raw SQL so already-encrypted values are skipped;
+    the ORM then rewrites only the plaintext ones. A single unreadable row is
+    reported and does not stop startup.
+    """
+    for server_id, raw_password, raw_sudo_password in db.execute(
+        text("SELECT id, password, sudo_password FROM servers")
+    ).all():
+        if is_encrypted(raw_password) and is_encrypted(raw_sudo_password):
+            continue
+        if not raw_password and not raw_sudo_password:
+            continue
+        try:
+            server = db.get(Server, server_id)
+            if server is None:
+                continue
+            if raw_password and not is_encrypted(raw_password):
+                server.password = encrypt_secret(server.password or raw_password)
+            if raw_sudo_password and not is_encrypted(raw_sudo_password):
+                server.sudo_password = encrypt_secret(server.sudo_password or raw_sudo_password)
+        except Exception as exc:  # one bad row must not block startup
+            print(f"[crypto] could not encrypt credentials for server {server_id}: {exc}")
+
+    for key_id, raw_private_key in db.execute(text("SELECT id, private_key FROM ssh_keys")).all():
+        if not raw_private_key or is_encrypted(raw_private_key):
+            continue
+        try:
+            ssh_key = db.get(SSHKey, key_id)
+            if ssh_key is not None:
+                ssh_key.private_key = encrypt_secret(ssh_key.private_key or raw_private_key)
+        except Exception as exc:
+            print(f"[crypto] could not encrypt SSH key {key_id}: {exc}")
+
+    smtp_setting = db.query(AppSetting).filter(AppSetting.key == SMTP_PASSWORD_SETTING_KEY).first()
+    if smtp_setting is not None and smtp_setting.value and not is_encrypted(smtp_setting.value):
+        smtp_setting.value = encrypt_secret(smtp_setting.value) or ""
+
+    db.commit()
 
 
 def client_ip_from_request(request: Request) -> str | None:
@@ -629,6 +697,17 @@ def get_smtp_setting(db: Session, key: str, config_key: str, fallback: str = "")
     return get_setting(config_key, fallback)
 
 
+def get_smtp_password(db: Session) -> str:
+    setting = db.query(AppSetting).filter(AppSetting.key == SMTP_PASSWORD_SETTING_KEY).first()
+    if setting is not None:
+        return decrypt_secret(setting.value) or ""
+    return get_setting("SMTP_PASSWORD", "")
+
+
+def set_smtp_password(db: Session, password: str | None) -> None:
+    set_app_setting(db, SMTP_PASSWORD_SETTING_KEY, encrypt_secret(password or "") or "")
+
+
 def get_email_alerts_enabled(db: Session) -> bool:
     raw = get_app_setting(
         db,
@@ -772,7 +851,7 @@ def send_admin_alert_email(db: Session, alert: Alert) -> None:
     host = get_smtp_setting(db, SMTP_HOST_SETTING_KEY, "SMTP_HOST", "localhost")
     port = int(get_smtp_setting(db, SMTP_PORT_SETTING_KEY, "SMTP_PORT", "25") or "25")
     username = get_smtp_setting(db, SMTP_USERNAME_SETTING_KEY, "SMTP_USERNAME", "")
-    password = get_smtp_setting(db, SMTP_PASSWORD_SETTING_KEY, "SMTP_PASSWORD", "")
+    password = get_smtp_password(db)
     use_tls = parse_bool_setting(get_smtp_setting(db, SMTP_USE_TLS_SETTING_KEY, "SMTP_USE_TLS", "false"), False)
     sender = get_smtp_setting(db, SMTP_FROM_SETTING_KEY, "SMTP_FROM", "daygle-server-manager@localhost")
     site_timezone = get_active_timezone()
@@ -2540,7 +2619,7 @@ def settings_page(request: Request, db: Session = Depends(get_db)):
         selected_smtp_use_tls=parse_bool_setting(get_smtp_setting(db, SMTP_USE_TLS_SETTING_KEY, "SMTP_USE_TLS", "false"), False),
         selected_smtp_from=get_smtp_setting(db, SMTP_FROM_SETTING_KEY, "SMTP_FROM", "daygle-server-manager@localhost"),
         selected_smtp_timeout=get_smtp_timeout(db),
-        smtp_password_set=bool(get_smtp_setting(db, SMTP_PASSWORD_SETTING_KEY, "SMTP_PASSWORD", "")),
+        smtp_password_set=bool(get_smtp_password(db)),
         selected_apt_lock_timeout=get_apt_lock_timeout(db),
         selected_ssh_connect_timeout=get_ssh_connect_timeout(db),
         selected_remote_command_timeout=get_remote_command_timeout(db),
@@ -2769,7 +2848,7 @@ def save_all_settings(
     prev_smtp_username = get_smtp_setting(db, SMTP_USERNAME_SETTING_KEY, "SMTP_USERNAME", "")
     prev_smtp_use_tls = parse_bool_setting(get_smtp_setting(db, SMTP_USE_TLS_SETTING_KEY, "SMTP_USE_TLS", "false"), False)
     prev_smtp_from = get_smtp_setting(db, SMTP_FROM_SETTING_KEY, "SMTP_FROM", "daygle-server-manager@localhost")
-    prev_smtp_password = get_smtp_setting(db, SMTP_PASSWORD_SETTING_KEY, "SMTP_PASSWORD", "")
+    prev_smtp_password = get_smtp_password(db)
     prev_smtp_timeout = get_smtp_timeout(db)
 
     new_smtp_password = prev_smtp_password
@@ -2801,7 +2880,7 @@ def save_all_settings(
         set_app_setting(db, SMTP_FROM_SETTING_KEY, sender)
         set_app_setting(db, SMTP_TIMEOUT_SETTING_KEY, str(normalized_smtp_timeout))
         if password_updated:
-            set_app_setting(db, SMTP_PASSWORD_SETTING_KEY, new_smtp_password)
+            set_smtp_password(db, new_smtp_password)
 
         log_audit(
             db,
@@ -3091,10 +3170,10 @@ def update_smtp_settings(
 
     password_updated = False
     if parse_bool_setting(clear_smtp_password, False):
-        set_app_setting(db, SMTP_PASSWORD_SETTING_KEY, "")
+        set_smtp_password(db, "")
         password_updated = True
     elif smtp_password:
-        set_app_setting(db, SMTP_PASSWORD_SETTING_KEY, smtp_password)
+        set_smtp_password(db, smtp_password)
         password_updated = True
 
     log_audit(
@@ -3146,7 +3225,7 @@ def test_smtp_settings(
 
     username = smtp_username.strip()
     use_tls = parse_bool_setting(smtp_use_tls, False)
-    password_to_use = smtp_password or get_smtp_setting(db, SMTP_PASSWORD_SETTING_KEY, "SMTP_PASSWORD", "")
+    password_to_use = smtp_password or get_smtp_password(db)
 
     try:
         test_smtp_connection(host, smtp_port, username, password_to_use, use_tls, normalized_smtp_timeout)
