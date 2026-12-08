@@ -199,7 +199,6 @@
   let currentServerId = null;
   let currentPath = "/";
   let currentFilePath = null;
-  let currentFileMode = null;
   let isDirty = false;
 
   // ── Elements ───────────────────────────────────────────────────────────
@@ -255,9 +254,9 @@
 
   // ── Helpers ────────────────────────────────────────────────────────────
   function escHtml(s) {
-    return String(s)
-      .replace(/&/g, "&amp;").replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    return String(s ?? "").replace(/[&<>"']/g, ch => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    }[ch]));
   }
 
   function notify(msg, type) {
@@ -510,7 +509,6 @@
       }
       const data = await resp.json();
       currentFilePath = filePath;
-      currentFileMode = null;
 
       if (data.binary) {
         editorFilename.textContent = filePath.split("/").pop();
@@ -521,7 +519,6 @@
       }
 
       editorEl.value = data.content || "";
-      currentFileMode = null;
       markDirty(false);
       setEditorVisible(true);
       updateLineNumbers();
@@ -627,16 +624,23 @@
   }
 
   // ── chmod modal ────────────────────────────────────────────────────────
+  // Keep a leading setuid/setgid/sticky digit instead of silently dropping it.
+  function specialBitsFromMode(mode) {
+    const raw = String(mode || "").replace(/^0o/i, "");
+    return raw.length === 4 && raw[0] !== "0" ? raw[0] : "";
+  }
+
   function octalFromCheckboxes() {
     const bit = (id) => chmodCheckboxes[id].checked ? 1 : 0;
     const u = bit("ur") * 4 + bit("uw") * 2 + bit("ux");
     const g = bit("gr") * 4 + bit("gw") * 2 + bit("gx");
     const o = bit("or") * 4 + bit("ow") * 2 + bit("ox");
-    return `${u}${g}${o}`;
+    return `${specialBitsFromMode(chmodOctal.value)}${u}${g}${o}`;
   }
 
   function checkboxesFromOctal(octal) {
-    const s = octal.replace(/^0o|^0/, "").padStart(3, "0").slice(-3);
+    const special = specialBitsFromMode(octal);
+    const s = String(octal || "").replace(/^0o/i, "").padStart(4, "0").slice(-3);
     const u = parseInt(s[0], 10);
     const g = parseInt(s[1], 10);
     const o = parseInt(s[2], 10);
@@ -649,7 +653,7 @@
     chmodCheckboxes.or.checked = !!(o & 4);
     chmodCheckboxes.ow.checked = !!(o & 2);
     chmodCheckboxes.ox.checked = !!(o & 1);
-    chmodOctal.value = `${u}${g}${o}`;
+    chmodOctal.value = `${special}${u}${g}${o}`;
   }
 
   function openChmodModal(entryPath, modeOctal) {

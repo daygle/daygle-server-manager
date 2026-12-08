@@ -179,7 +179,12 @@
           <i class="fas fa-envelope"></i>
           <span>SMTP Settings</span>
         </div>
-        <div id="test-smtp-container"></div>
+        <div id="test-smtp-container">
+          <button type="submit" form="test-smtp-form" class="btn btn-warning" id="test-smtp-btn">
+            <i class="fas fa-vial"></i>
+            <span>Test SMTP</span>
+          </button>
+        </div>
       </div>
     </div>
     <div class="card-body">
@@ -260,10 +265,6 @@
   <input type="hidden" id="test-smtp_password" name="smtp_password" />
   <input type="hidden" id="test-smtp_use_tls" name="smtp_use_tls" />
   <input type="hidden" id="test-smtp_timeout_seconds" name="smtp_timeout_seconds" />
-  <button type="submit" class="btn btn-warning" id="test-smtp-btn">
-    <i class="fas fa-vial"></i>
-    <span>Test SMTP</span>
-  </button>
 </form>
 
 <script>
@@ -304,13 +305,12 @@ function handleTestSmtpClick(e) {
 }
 
 document.addEventListener('DOMContentLoaded', function() {
-  const container = document.getElementById('test-smtp-container');
   const form = document.getElementById('test-smtp-form');
   const btn = document.getElementById('test-smtp-btn');
-  
-  if (container && form && btn) {
-    container.appendChild(form);
-    form.style.display = 'inline';
+
+  // The button lives in the settings form header but targets the hidden test form
+  // via its form= attribute, so the two forms are never nested.
+  if (form && btn) {
     btn.addEventListener('click', handleTestSmtpClick);
   }
 });

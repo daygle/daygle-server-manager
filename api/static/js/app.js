@@ -6,14 +6,11 @@ const serverForm = document.getElementById("server-form");
 const runForm = document.getElementById("run-form");
 const scheduleForm = document.getElementById("schedule-form");
 const jobsBody = document.getElementById("jobs-body");
-const schedulesBody = document.getElementById("schedules-body");
 const serverStatusBody = document.getElementById("server-status-body");
 const refreshAllServerStatusBtn = document.getElementById("refresh_all_server_status_btn");
 const serverStatusLastUpdated = document.getElementById("server_status_last_updated");
 const serverStatusAutoCheckToggle = document.getElementById("server_status_auto_check_toggle");
 const serverStatusAutoCheckInterval = document.getElementById("server_status_auto_check_interval");
-const latestLog = document.getElementById("latest-log");
-const selectedJobLabel = document.getElementById("selected-job-label");
 const scheduleFormCard = document.getElementById("scheduleFormCard");
 const scheduledUpdatesCard = document.getElementById("scheduledUpdatesCard");
 const createScheduleBtn = document.getElementById("create_schedule_btn");
@@ -68,187 +65,25 @@ let selectedJobId = null;
 let syncJobsLiveRefreshState = null;
 let serverStatusAutoCheckTimerId = null;
 let serverStatusAutoCheckInFlight = false;
+// Tracks whether the displayed interval came from the server or the user, so a
+// stale fallback value is never written back over the persisted one.
+let serverStatusIntervalKnown = false;
 const SERVER_STATUS_AUTO_CHECK_ENABLED_KEY = "serverStatusAutoCheckEnabled";
 const SERVER_STATUS_AUTO_CHECK_INTERVAL_KEY = "serverStatusAutoCheckInterval";
-
-function intervalSecondsToServerStatusCron(intervalSeconds) {
-  const parsed = Number(intervalSeconds);
-  if (!Number.isFinite(parsed)) {
-    return "*/1 * * * *";
-  }
-  const normalized = Math.max(60, Math.trunc(parsed));
-  if (normalized % 604800 === 0) {
-    return "0 0 * * 0";
-  }
-  if (normalized % 86400 === 0) {
-    return "0 0 * * *";
-  }
-  if (normalized % 3600 === 0) {
-    const hourStep = Math.max(1, Math.trunc(normalized / 3600));
-    if (hourStep <= 23) {
-      return `0 */${hourStep} * * *`;
-    }
-  }
-  if (normalized % 60 === 0) {
-    const minuteStep = Math.max(1, Math.trunc(normalized / 60));
-    if (minuteStep <= 59) {
-      return `*/${minuteStep} * * * *`;
-    }
-  }
-  return "*/1 * * * *";
-}
-
-function normalizeCronWhitespace(rawValue) {
-  return String(rawValue || "").trim().replace(/\s+/g, " ");
-}
-
-function expandCronToken(token, min, max) {
-  const values = new Set();
-  const segment = String(token || "").trim();
-  if (!segment) {
-    return null;
-  }
-
-  const [rangePartRaw, stepPartRaw] = segment.split("/");
-  if (segment.split("/").length > 2) {
-    return null;
-  }
-
-  let step = 1;
-  if (stepPartRaw != null) {
-    step = Number(stepPartRaw);
-    if (!Number.isInteger(step) || step < 1) {
-      return null;
-    }
-  }
-
-  let start = min;
-  let end = max;
-  const rangePart = rangePartRaw == null ? segment : rangePartRaw;
-
-  if (rangePart !== "*") {
-    if (rangePart.includes("-")) {
-      const [startRaw, endRaw] = rangePart.split("-");
-      if (rangePart.split("-").length !== 2) {
-        return null;
-      }
-      start = Number(startRaw);
-      end = Number(endRaw);
-      if (!Number.isInteger(start) || !Number.isInteger(end) || start > end) {
-        return null;
-      }
-    } else {
-      start = Number(rangePart);
-      end = start;
-      if (!Number.isInteger(start)) {
-        return null;
-      }
-    }
-  }
-
-  if (start < min || end > max) {
-    return null;
-  }
-
-  for (let value = start; value <= end; value += step) {
-    values.add(value);
-  }
-  return values;
-}
-
-function parseCronField(fieldValue, min, max) {
-  const tokens = String(fieldValue || "").split(",").map((t) => t.trim()).filter(Boolean);
-  if (!tokens.length) {
-    return null;
-  }
-  const result = new Set();
-  for (const token of tokens) {
-    const expanded = expandCronToken(token, min, max);
-    if (!expanded) {
-      return null;
-    }
-    for (const value of expanded) {
-      result.add(value);
-    }
-  }
-  return result;
-}
-
-function parseServerStatusCronExpression(cronExpression) {
-  const normalized = normalizeCronWhitespace(cronExpression);
-  const parts = normalized.split(" ");
-  if (parts.length !== 5) {
-    return null;
-  }
-
-  const parsed = {
-    minute: parseCronField(parts[0], 0, 59),
-    hour: parseCronField(parts[1], 0, 23),
-    dayOfMonth: parseCronField(parts[2], 1, 31),
-    month: parseCronField(parts[3], 1, 12),
-    dayOfWeek: parseCronField(parts[4], 0, 6),
-  };
-
-  if (!parsed.minute || !parsed.hour || !parsed.dayOfMonth || !parsed.month || !parsed.dayOfWeek) {
-    return null;
-  }
-
-  return { normalized, parsed };
-}
-
-function cronMatchesDate(parsedCron, date) {
-  return parsedCron.minute.has(date.getMinutes())
-    && parsedCron.hour.has(date.getHours())
-    && parsedCron.dayOfMonth.has(date.getDate())
-    && parsedCron.month.has(date.getMonth() + 1)
-    && parsedCron.dayOfWeek.has(date.getDay());
-}
-
-function nextServerStatusCronRun(parsedCron, fromDate = new Date()) {
-  const probe = new Date(fromDate.getTime());
-  probe.setSeconds(0, 0);
-  probe.setMinutes(probe.getMinutes() + 1);
-
-  // Search up to ~2 years of minute slots.
-  for (let i = 0; i < 1051200; i += 1) {
-    if (cronMatchesDate(parsedCron, probe)) {
-      return new Date(probe.getTime());
-    }
-    probe.setMinutes(probe.getMinutes() + 1);
-  }
-  return null;
-}
-
-function serverStatusCronToIntervalSeconds(cronExpression) {
-  const parsed = parseServerStatusCronExpression(cronExpression);
-  if (!parsed) {
-    return null;
-  }
-  const firstRun = nextServerStatusCronRun(parsed.parsed, new Date());
-  if (!firstRun) {
-    return null;
-  }
-  const secondRun = nextServerStatusCronRun(parsed.parsed, new Date(firstRun.getTime()));
-  if (!secondRun) {
-    return null;
-  }
-  return Math.max(60, Math.round((secondRun.getTime() - firstRun.getTime()) / 1000));
-}
+// The server only persists these intervals, so the UI must offer exactly these.
+const SERVER_STATUS_AUTO_CHECK_INTERVALS = [30, 60, 300, 600];
+const SERVER_STATUS_AUTO_CHECK_DEFAULT_INTERVAL_SECONDS = 60;
 
 function normalizeServerStatusAutoCheckIntervalValue(rawValue) {
   if (rawValue == null) {
     return null;
   }
-  const raw = String(rawValue).trim();
-  if (!raw) {
+  const seconds = Number(String(rawValue).trim());
+  if (!Number.isFinite(seconds)) {
     return null;
   }
-  const asNumber = Number(raw);
-  if (Number.isFinite(asNumber)) {
-    return intervalSecondsToServerStatusCron(asNumber);
-  }
-  const parsed = parseServerStatusCronExpression(raw);
-  return parsed ? parsed.normalized : null;
+  const normalized = Math.trunc(seconds);
+  return SERVER_STATUS_AUTO_CHECK_INTERVALS.includes(normalized) ? normalized : null;
 }
 
 function getLocalServerStatusPreferences() {
@@ -264,7 +99,9 @@ function getLocalServerStatusPreferences() {
 
 function setLocalServerStatusPreferences(enabled, interval) {
   try {
-    localStorage.setItem(SERVER_STATUS_AUTO_CHECK_ENABLED_KEY, String(Boolean(enabled)));
+    if (enabled != null) {
+      localStorage.setItem(SERVER_STATUS_AUTO_CHECK_ENABLED_KEY, String(Boolean(enabled)));
+    }
     if (interval != null) {
       localStorage.setItem(SERVER_STATUS_AUTO_CHECK_INTERVAL_KEY, String(interval));
     }
@@ -273,24 +110,29 @@ function setLocalServerStatusPreferences(enabled, interval) {
   }
 }
 
+// Only the fields passed in are sent, so changing one preference never rewrites the other.
 async function persistServerStatusPreferences(enabled, interval, { showFeedback = true } = {}) {
-  let normalizedInterval = normalizeServerStatusAutoCheckIntervalValue(interval) || "*/1 * * * *";
-  if (!enabled && !normalizeServerStatusAutoCheckIntervalValue(interval)) {
-    normalizedInterval = "*/1 * * * *";
+  const params = new URLSearchParams();
+  if (enabled != null) {
+    params.set("enabled", String(Boolean(enabled)));
   }
-  const intervalSeconds = serverStatusCronToIntervalSeconds(normalizedInterval);
-  if (!intervalSeconds) {
-    if (showFeedback) {
-      notify("Invalid cron expression. Use 5 fields like */5 * * * *.", "error");
+  let intervalSeconds = null;
+  if (interval != null) {
+    intervalSeconds = normalizeServerStatusAutoCheckIntervalValue(interval);
+    if (!intervalSeconds) {
+      if (showFeedback) {
+        notify("Choose a supported check frequency: 30 seconds, 1 minute, 5 minutes, or 10 minutes.", "error");
+      }
+      return;
     }
+    params.set("interval_seconds", String(intervalSeconds));
+  }
+  if (!params.toString()) {
     return;
   }
-  setLocalServerStatusPreferences(enabled, normalizedInterval);
+  setLocalServerStatusPreferences(enabled, intervalSeconds);
   try {
-    const response = await fetch(
-      `/api/server-status/preferences?enabled=${encodeURIComponent(String(Boolean(enabled)))}&interval_seconds=${encodeURIComponent(String(intervalSeconds))}`,
-      { method: "POST" }
-    );
+    const response = await fetch(`/api/server-status/preferences?${params.toString()}`, { method: "POST" });
     if (!response.ok) {
       throw new Error("Server preference save failed");
     }
@@ -313,7 +155,7 @@ async function loadServerStatusPreferences() {
   const localPrefs = getLocalServerStatusPreferences();
   const normalizedLocalInterval = normalizeServerStatusAutoCheckIntervalValue(localPrefs.interval);
   if (normalizedLocalInterval) {
-    serverStatusAutoCheckInterval.value = normalizedLocalInterval;
+    serverStatusAutoCheckInterval.value = String(normalizedLocalInterval);
   }
   serverStatusAutoCheckToggle.checked = Boolean(localPrefs.enabled);
 
@@ -324,9 +166,11 @@ async function loadServerStatusPreferences() {
       return;
     }
     const data = await response.json();
-    const intervalValue = intervalSecondsToServerStatusCron(data.interval_seconds);
-    serverStatusAutoCheckInterval.value = intervalValue;
+    const intervalValue = normalizeServerStatusAutoCheckIntervalValue(data.interval_seconds)
+      || SERVER_STATUS_AUTO_CHECK_DEFAULT_INTERVAL_SECONDS;
+    serverStatusAutoCheckInterval.value = String(intervalValue);
     serverStatusAutoCheckToggle.checked = data.enabled === true;
+    serverStatusIntervalKnown = true;
     setLocalServerStatusPreferences(serverStatusAutoCheckToggle.checked, serverStatusAutoCheckInterval.value);
   } catch (error) {
     // Keep local fallback if preferences endpoint is unreachable.
@@ -965,19 +809,13 @@ function scheduleNextServerStatusAutoCheck() {
     return;
   }
 
-  const parsed = parseServerStatusCronExpression(serverStatusAutoCheckInterval.value);
-  if (!parsed) {
-    notify("Invalid cron expression. Use 5 fields like */5 * * * *.", "error");
+  const intervalSeconds = normalizeServerStatusAutoCheckIntervalValue(serverStatusAutoCheckInterval.value);
+  if (!intervalSeconds) {
+    notify("Choose a supported check frequency: 30 seconds, 1 minute, 5 minutes, or 10 minutes.", "error");
     return;
   }
 
-  const nextRun = nextServerStatusCronRun(parsed.parsed, new Date());
-  if (!nextRun) {
-    notify("Could not calculate next run time for this cron expression.", "error");
-    return;
-  }
-
-  const delayMs = Math.min(2147483647, Math.max(1000, nextRun.getTime() - Date.now()));
+  const delayMs = intervalSeconds * 1000;
   serverStatusAutoCheckTimerId = setTimeout(async () => {
     if (!serverStatusAutoCheckToggle?.checked || serverStatusAutoCheckInFlight) {
       scheduleNextServerStatusAutoCheck();
@@ -1001,10 +839,10 @@ function startServerStatusAutoCheck() {
 
   const normalized = normalizeServerStatusAutoCheckIntervalValue(serverStatusAutoCheckInterval.value);
   if (!normalized) {
-    notify("Invalid cron expression. Use 5 fields like */5 * * * *.", "error");
+    notify("Choose a supported check frequency: 30 seconds, 1 minute, 5 minutes, or 10 minutes.", "error");
     return;
   }
-  serverStatusAutoCheckInterval.value = normalized;
+  serverStatusAutoCheckInterval.value = String(normalized);
 
   // Run once immediately when enabled so users do not wait for the first interval.
   serverStatusAutoCheckInFlight = true;
@@ -1033,19 +871,22 @@ refreshAllServerStatusBtn?.addEventListener("click", async () => {
 
 if (serverStatusAutoCheckToggle && serverStatusAutoCheckInterval) {
   serverStatusAutoCheckToggle.addEventListener("change", () => {
-    void persistServerStatusPreferences(serverStatusAutoCheckToggle.checked, serverStatusAutoCheckInterval.value, { showFeedback: true });
+    // Enabling or disabling must not rewrite an interval this page never loaded.
+    const interval = serverStatusIntervalKnown ? serverStatusAutoCheckInterval.value : null;
+    void persistServerStatusPreferences(serverStatusAutoCheckToggle.checked, interval, { showFeedback: true });
     applyServerStatusAutoCheckState();
   });
 
   serverStatusAutoCheckInterval.addEventListener("change", () => {
     const normalized = normalizeServerStatusAutoCheckIntervalValue(serverStatusAutoCheckInterval.value);
     if (!normalized) {
-      notify("Invalid cron expression. Use 5 fields like */5 * * * *.", "error");
-      serverStatusAutoCheckInterval.value = "*/1 * * * *";
+      notify("Choose a supported check frequency: 30 seconds, 1 minute, 5 minutes, or 10 minutes.", "error");
+      serverStatusAutoCheckInterval.value = String(SERVER_STATUS_AUTO_CHECK_DEFAULT_INTERVAL_SECONDS);
     } else {
-      serverStatusAutoCheckInterval.value = normalized;
+      serverStatusAutoCheckInterval.value = String(normalized);
     }
-    void persistServerStatusPreferences(serverStatusAutoCheckToggle.checked, serverStatusAutoCheckInterval.value, { showFeedback: true });
+    serverStatusIntervalKnown = true;
+    void persistServerStatusPreferences(null, serverStatusAutoCheckInterval.value, { showFeedback: true });
     applyServerStatusAutoCheckState();
   });
 
@@ -1419,7 +1260,9 @@ const SECTION_LABELS = {
 
 function renderJobOutput(raw) {
   if (!raw) return "No output loaded.";
-  const sectionPattern = /^\[([a-z-]+)\]\n?/gm;
+  // Only treat known section tags as headers so command output that happens to
+  // contain something like "[error]" is not split into a fake section.
+  const sectionPattern = new RegExp(`^\\[(${Object.keys(SECTION_LABELS).join("|")})\\]\\n?`, "gm");
   const parts = [];
   let match;
   const matches = [];
@@ -1892,7 +1735,8 @@ if (jobsBody) {
   if (isServerRenderedJobsPage) {
     const liveUpdatesToggle = document.getElementById("live_updates_toggle");
     const searchParams = new URLSearchParams(window.location.search);
-    const hasActiveFilters = ["q", "status", "job_type", "date_from", "date_to", "job_id"].some((key) => {
+    // job_id is a deep link, not a filter, so it must not disable live updates.
+    const hasActiveFilters = ["q", "status", "job_type", "date_from", "date_to"].some((key) => {
       const value = (searchParams.get(key) || "").trim();
       return value.length > 0;
     }) || Number(searchParams.get("page") || "1") > 1;
@@ -1942,9 +1786,13 @@ if (jobsBody) {
 
       updateLiveRefreshState();
     }
-  } else {
-    setInterval(loadJobs, 5000);
-    loadJobs();
+
+    // Deep links from the alerts page (/updates/jobs?job_id=N) open that job's output.
+    if (pendingAutoOpenJobId) {
+      const autoOpenId = pendingAutoOpenJobId;
+      pendingAutoOpenJobId = null;
+      void viewJobOutput(autoOpenId);
+    }
   }
 }
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
@@ -130,6 +131,7 @@ SERVER_STATUS_AUTO_CHECK_ENABLED_SETTING_PREFIX = "server_status_auto_check_enab
 SERVER_STATUS_AUTO_CHECK_INTERVAL_SETTING_PREFIX = "server_status_auto_check_interval_user_"
 SERVER_STATUS_AUTO_CHECK_DEFAULT_INTERVAL_SECONDS = 60
 SERVER_STATUS_AUTO_CHECK_ALLOWED_INTERVAL_SECONDS = {30, 60, 300, 600}
+SERVER_STATUS_CHECK_MAX_WORKERS = 4
 DEFAULT_APT_LOCK_TIMEOUT_SECONDS = 120
 MAX_APT_LOCK_TIMEOUT_SECONDS = 3600
 DEFAULT_SSH_CONNECT_TIMEOUT_SECONDS = 30
@@ -287,6 +289,43 @@ def ensure_schema_columns() -> None:
             conn.execute(text(statement))
 
 
+def client_ip_from_request(request: Request) -> str | None:
+    """Return the caller's IP address, preferring the nearest proxy hop.
+
+    ``X-Forwarded-For`` is client-controlled, so the left-most entry can be
+    spoofed. The right-most entry is the one appended by the closest reverse
+    proxy; fall back to the socket peer address when the header is absent.
+    """
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        candidate = forwarded.split(",")[-1].strip()
+        if candidate:
+            return candidate
+    return request.client.host if request.client else None
+
+
+def safe_redirect_target(request: Request, fallback: str) -> str:
+    """Return the Referer *path* when it is same-origin, otherwise *fallback*.
+
+    Using the raw Referer header in a redirect would let a crafted link send a
+    signed-in user to another site after a POST.
+    """
+    referer = request.headers.get("referer")
+    if not referer:
+        return fallback
+
+    parsed = urlsplit(referer)
+    if parsed.netloc and parsed.netloc != request.headers.get("host"):
+        return fallback
+
+    path = parsed.path or "/"
+    if not path.startswith("/") or path.startswith("//"):
+        return fallback
+    if parsed.query:
+        return f"{path}?{parsed.query}"
+    return path
+
+
 def log_audit(
     db: Session,
     action: str,
@@ -300,8 +339,7 @@ def log_audit(
 ) -> None:
     ip = ip_address
     if ip is None and request:
-        forwarded = request.headers.get("x-forwarded-for")
-        ip = forwarded.split(",")[0].strip() if forwarded else (request.client.host if request.client else None)
+        ip = client_ip_from_request(request)
     entry = AuditLog(
         action=action,
         actor_id=actor.id if actor else None,
@@ -624,12 +662,6 @@ def get_active_page_size() -> int:
     return getattr(app.state, "page_size", DEFAULT_PAGE_SIZE)
 
 
-def get_user_page_size(user: User) -> int:
-    if user and user.page_size and user.page_size in VALID_PAGE_SIZES:
-        return user.page_size
-    return DEFAULT_PAGE_SIZE
-
-
 def get_effective_page_size(user: User | None, db: Session | None = None) -> int:
     if user and user.page_size and user.page_size in VALID_PAGE_SIZES:
         return user.page_size
@@ -793,8 +825,24 @@ def create_alert(
     source_type: str | None = None,
     source_id: str | int | None = None,
     send_email: bool = True,
+    dedupe: bool = False,
 ) -> Alert:
     level = normalize_alert_level(level)
+    if dedupe:
+        # Recurring checks (e.g. server status) should not stack duplicate alerts
+        # for a condition that is already open and unacknowledged.
+        existing = (
+            db.query(Alert)
+            .filter(
+                Alert.title == title,
+                Alert.source_type == source_type,
+                Alert.source_id == (str(source_id) if source_id is not None else None),
+                Alert.acknowledged_at.is_(None),
+            )
+            .first()
+        )
+        if existing:
+            return existing
     alert = Alert(
         level=level,
         title=title,
@@ -923,6 +971,8 @@ def run_schedule_loop() -> None:
                 purge_old_history(db)
                 next_purge_at = monotonic() + 3600
         except Exception as exc:
+            # Roll back first so the session is usable again on the next poll.
+            db.rollback()
             print(f"[schedule-worker] error: {type(exc).__name__}: {exc}")
         finally:
             db.close()
@@ -1081,7 +1131,9 @@ def get_session_user(request: Request, db: Session) -> User | None:
         return None
 
     timeout_minutes = get_active_login_timeout_minutes()
-    now_ts = int(datetime.utcnow().timestamp())
+    # Use the real UTC epoch: datetime.utcnow().timestamp() reads the naive value
+    # as local time, which shifts the idle timeout in non-UTC containers.
+    now_ts = int(datetime.now(timezone.utc).timestamp())
     last_seen_raw = request.session.get("last_seen_at")
     try:
         last_seen_ts = int(last_seen_raw) if last_seen_raw is not None else None
@@ -1227,13 +1279,14 @@ def build_server_connect_kwargs(
         if not resolved_ssh_key_id:
             raise HTTPException(status_code=400, detail="SSH key is required for key auth")
 
+    connect_timeout = get_ssh_connect_timeout(db)
     connect_kwargs = {
         "hostname": host,
         "port": port,
         "username": username,
-        "timeout": get_ssh_connect_timeout(db),
-        "banner_timeout": get_ssh_connect_timeout(db),
-        "auth_timeout": get_ssh_connect_timeout(db),
+        "timeout": connect_timeout,
+        "banner_timeout": connect_timeout,
+        "auth_timeout": connect_timeout,
         "allow_agent": False,
         "look_for_keys": False,
     }
@@ -1435,6 +1488,7 @@ def run_saved_server_health_check(db: Session, server: Server) -> dict:
                 message=f"CPU usage is {cpu_usage:.1f}% (threshold: {cpu_threshold}%) on {server.name} ({server.host}).",
                 source_type="server",
                 source_id=server.id,
+                dedupe=True,
             )
         if ram_threshold > 0 and ram_usage is not None and ram_usage >= ram_threshold:
             create_alert(
@@ -1444,6 +1498,7 @@ def run_saved_server_health_check(db: Session, server: Server) -> dict:
                 message=f"RAM usage is {ram_usage:.1f}% (threshold: {ram_threshold}%) on {server.name} ({server.host}).",
                 source_type="server",
                 source_id=server.id,
+                dedupe=True,
             )
         if storage_threshold > 0 and storage_usage is not None and storage_usage >= storage_threshold:
             create_alert(
@@ -1453,6 +1508,7 @@ def run_saved_server_health_check(db: Session, server: Server) -> dict:
                 message=f"Disk usage is {storage_usage:.1f}% (threshold: {storage_threshold}%) on {server.name} ({server.host}).",
                 source_type="server",
                 source_id=server.id,
+                dedupe=True,
             )
         if load_threshold_1 > 0 and load_avg_1 is not None and load_avg_1 >= load_threshold_1:
             create_alert(
@@ -1462,6 +1518,7 @@ def run_saved_server_health_check(db: Session, server: Server) -> dict:
                 message=f"1-minute load average is {load_avg_1:.2f} (threshold: {load_threshold_1}) on {server.name} ({server.host}).",
                 source_type="server",
                 source_id=server.id,
+                dedupe=True,
             )
         if load_threshold_5 > 0 and load_avg_5 is not None and load_avg_5 >= load_threshold_5:
             create_alert(
@@ -1471,6 +1528,7 @@ def run_saved_server_health_check(db: Session, server: Server) -> dict:
                 message=f"5-minute load average is {load_avg_5:.2f} (threshold: {load_threshold_5}) on {server.name} ({server.host}).",
                 source_type="server",
                 source_id=server.id,
+                dedupe=True,
             )
         if load_threshold_15 > 0 and load_avg_15 is not None and load_avg_15 >= load_threshold_15:
             create_alert(
@@ -1480,6 +1538,7 @@ def run_saved_server_health_check(db: Session, server: Server) -> dict:
                 message=f"15-minute load average is {load_avg_15:.2f} (threshold: {load_threshold_15}) on {server.name} ({server.host}).",
                 source_type="server",
                 source_id=server.id,
+                dedupe=True,
             )
 
     return serialize_server_health(server)
@@ -1551,7 +1610,7 @@ def setup_submit(
     db.refresh(user)
 
     request.session["user_id"] = user.id
-    request.session["last_seen_at"] = int(datetime.utcnow().timestamp())
+    request.session["last_seen_at"] = int(datetime.now(timezone.utc).timestamp())
     return RedirectResponse(url="/setup/complete", status_code=303)
 
 
@@ -1602,10 +1661,7 @@ _DUMMY_PASSWORD_HASH = hash_password(secrets.token_urlsafe(32))
 
 
 def _login_client_key(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip() or "unknown"
-    return request.client.host if request.client else "unknown"
+    return client_ip_from_request(request) or "unknown"
 
 
 def login_attempts_exceeded(client_key: str) -> tuple[bool, int]:
@@ -1691,7 +1747,7 @@ def login_submit(
     # Start a fresh session for the newly authenticated user (session-fixation hardening).
     request.session.clear()
     request.session["user_id"] = user.id
-    request.session["last_seen_at"] = int(datetime.utcnow().timestamp())
+    request.session["last_seen_at"] = int(datetime.now(timezone.utc).timestamp())
     log_audit(
         db,
         "user.login",
@@ -1876,7 +1932,7 @@ async def ssh_terminal_socket(websocket: WebSocket):
     await websocket.accept()
 
     db = SessionLocal()
-    client = create_ssh_client()
+    client: paramiko.SSHClient | None = None
     channel = None
     output_task: asyncio.Task | None = None
     current_user: User | None = None
@@ -1924,11 +1980,17 @@ async def ssh_terminal_socket(websocket: WebSocket):
             existing_server=server,
         )
 
+        # Only open an SSH client once the token, user, and server are validated.
+        client = create_ssh_client()
         await asyncio.to_thread(client.connect, **connect_kwargs)
         channel = await asyncio.to_thread(client.invoke_shell, term="xterm", width=120, height=32)
 
         forwarded_for = websocket.headers.get("x-forwarded-for")
-        websocket_ip = forwarded_for.split(",")[0].strip() if forwarded_for else (websocket.client.host if websocket.client else None)
+        websocket_ip = (
+            forwarded_for.split(",")[-1].strip()
+            if forwarded_for
+            else (websocket.client.host if websocket.client else None)
+        )
 
         log_audit(
             db,
@@ -1988,10 +2050,11 @@ async def ssh_terminal_socket(websocket: WebSocket):
                 channel.close()
             except Exception:
                 pass
-        try:
-            client.close()
-        except Exception:
-            pass
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
         db.close()
 
 
@@ -2116,9 +2179,12 @@ def updates_jobs_page(request: Request, db: Session = Depends(get_db)):
 
     if raw_q:
         like_term = f"%{raw_q}%"
-        query = query.filter(
+        # UpdateJob.server_name is a Python property, not a column, so search the
+        # joined server name instead. The outer join keeps jobs whose server was
+        # deleted matchable by summary or id.
+        query = query.outerjoin(Server, UpdateJob.server_id == Server.id).filter(
             or_(
-                UpdateJob.server_name.ilike(like_term),
+                Server.name.ilike(like_term),
                 UpdateJob.summary.ilike(like_term),
                 func.cast(UpdateJob.id, String).ilike(like_term),
             )
@@ -2420,7 +2486,7 @@ def update_user_theme_preference(
     normalized_theme = normalize_theme(theme)
     if not normalized_theme:
         set_flash(request, "Invalid theme selection.", "error")
-        return RedirectResponse(url=request.headers.get("referer", "/user-settings"), status_code=303)
+        return RedirectResponse(url=safe_redirect_target(request, "/user-settings"), status_code=303)
 
     previous_theme = normalize_theme(current_user.theme_preference) or DEFAULT_THEME
     current_user.theme_preference = None if normalized_theme == DEFAULT_THEME else normalized_theme
@@ -2438,7 +2504,7 @@ def update_user_theme_preference(
             detail=f"Changed theme preference from {previous_theme} to {normalized_theme}",
         )
 
-    return RedirectResponse(url=request.headers.get("referer", "/user-settings"), status_code=303)
+    return RedirectResponse(url=safe_redirect_target(request, "/user-settings"), status_code=303)
 
 
 @app.get("/settings", response_class=HTMLResponse)
@@ -3213,8 +3279,8 @@ def update_user(
     first_name: str = Form(""),
     last_name: str = Form(""),
     email: str = Form(""),
-    is_admin: bool = Form(False),
-    enabled: bool = Form(False),
+    is_admin: bool | None = Form(None),
+    enabled: bool | None = Form(None),
     db: Session = Depends(get_db),
 ):
     current_user = get_session_user(request, db)
@@ -3228,6 +3294,13 @@ def update_user(
     if not user:
         set_flash(request, "User not found.", "error")
         return RedirectResponse(url="/users", status_code=303)
+
+    # The self-edit guard disables the account-status control in the browser, so
+    # the field can be omitted from the submission; keep the stored value then.
+    if is_admin is None:
+        is_admin = user.is_admin
+    if enabled is None:
+        enabled = user.enabled
 
     clean_username = username.strip()
     if len(clean_username) < 3:
@@ -3598,8 +3671,6 @@ def alerts_page(request: Request, db: Session = Depends(get_db)):
     if page > total_pages:
         page = total_pages
 
-    unacknowledged_count = db.query(func.count(Alert.id)).filter(Alert.acknowledged_at.is_(None)).scalar() or 0
-
     alerts = query.order_by(Alert.created_at.desc()).offset((page - 1) * page_size).limit(page_size).all()
 
     base_query = {
@@ -3633,7 +3704,6 @@ def alerts_page(request: Request, db: Session = Depends(get_db)):
         search_q=q,
         selected_level=level_filter,
         selected_state=state_filter,
-        unacknowledged_count=unacknowledged_count,
     )
 
 
@@ -3665,7 +3735,7 @@ def acknowledge_alert(alert_id: int, request: Request, db: Session = Depends(get
             detail=f"Acknowledged alert level={alert.level}",
         )
 
-    return RedirectResponse(url=request.headers.get("referer", "/alerts"), status_code=303)
+    return RedirectResponse(url=safe_redirect_target(request, "/alerts"), status_code=303)
 
 
 @app.post("/alerts/{alert_id}/dismiss")
@@ -3695,7 +3765,7 @@ def dismiss_alert(alert_id: int, request: Request, db: Session = Depends(get_db)
         target_label=alert_title,
         detail=f"Dismissed alert level={alert.level}",
     )
-    return RedirectResponse(url=request.headers.get("referer", "/alerts"), status_code=303)
+    return RedirectResponse(url=safe_redirect_target(request, "/alerts"), status_code=303)
 
 
 @app.post("/api/ssh-keys", response_model=SSHKeyRead)
@@ -3892,13 +3962,34 @@ def check_server_status(server_id: int, request: Request, db: Session = Depends(
     return run_saved_server_health_check(db, server)
 
 
+def check_server_status_by_id(server_id: int) -> dict | None:
+    """Run one health check with its own session so checks can run in parallel."""
+    db = SessionLocal()
+    try:
+        server = db.query(Server).filter(Server.id == server_id).first()
+        if not server:
+            return None
+        return run_saved_server_health_check(db, server)
+    finally:
+        db.close()
+
+
 @app.post("/api/server-status/check-all")
 def check_all_server_statuses(request: Request, db: Session = Depends(get_db)):
     require_api_user(request, db)
 
-    servers = db.query(Server).order_by(Server.name.asc()).all()
+    # Each check opens its own SSH connection and samples CPU for a second, so a
+    # sequential loop over many servers takes minutes. Run a few in parallel.
+    server_ids = [row[0] for row in db.query(Server.id).order_by(Server.name.asc()).all()]
+    if server_ids:
+        workers = min(SERVER_STATUS_CHECK_MAX_WORKERS, len(server_ids))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(check_server_status_by_id, server_ids))
+    else:
+        results = []
+
     return {
-        "items": [run_saved_server_health_check(db, server) for server in servers],
+        "items": [item for item in results if item],
         "checked_at": datetime.utcnow().isoformat(),
     }
 
@@ -3916,19 +4007,26 @@ def get_server_status_preferences(request: Request, db: Session = Depends(get_db
 @app.post("/api/server-status/preferences")
 def update_server_status_preferences(
     request: Request,
-    enabled: bool = Query(...),
-    interval_seconds: int = Query(SERVER_STATUS_AUTO_CHECK_DEFAULT_INTERVAL_SECONDS),
+    enabled: bool | None = Query(None),
+    interval_seconds: int | None = Query(None),
     db: Session = Depends(get_db),
 ):
+    # Each field is optional so clients can update just the one they changed;
+    # re-sending a value the client never received could overwrite it.
     current_user = require_api_user(request, db)
-    normalized_interval = normalize_server_status_auto_check_interval(interval_seconds)
-    if normalized_interval is None:
-        raise HTTPException(status_code=400, detail="Invalid auto-check interval.")
+    current_enabled, current_interval = get_server_status_auto_check_preferences(db, current_user.id)
+
+    if interval_seconds is None:
+        normalized_interval = current_interval
+    else:
+        normalized_interval = normalize_server_status_auto_check_interval(interval_seconds)
+        if normalized_interval is None:
+            raise HTTPException(status_code=400, detail="Invalid auto-check interval.")
 
     persisted_enabled, persisted_interval = set_server_status_auto_check_preferences(
         db,
         current_user.id,
-        enabled=bool(enabled),
+        enabled=current_enabled if enabled is None else bool(enabled),
         interval_seconds=normalized_interval,
     )
     return {
@@ -4386,6 +4484,14 @@ def create_server(server_data: ServerCreate, request: Request, db: Session = Dep
     existing = db.query(Server).filter(Server.name == server_data.name).first()
     if existing:
         raise HTTPException(status_code=400, detail="Server name already exists")
+
+    if server_data.auth_method == "key":
+        if not server_data.ssh_key_id:
+            raise HTTPException(status_code=400, detail="SSH key is required for key auth")
+        if not db.query(SSHKey).filter(SSHKey.id == server_data.ssh_key_id).first():
+            raise HTTPException(status_code=400, detail="Selected SSH key does not exist")
+    elif not server_data.password:
+        raise HTTPException(status_code=400, detail="SSH password is required for password auth")
 
     server = Server(**server_data.model_dump())
     db.add(server)
