@@ -1,4 +1,4 @@
-fastapi==0.165.0
+fastapi==0.165.2
 uvicorn[standard]==0.55.0
 SQLAlchemy==2.1.9
 paramiko==5.1.0
