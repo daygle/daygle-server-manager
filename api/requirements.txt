@@ -4,7 +4,7 @@ SQLAlchemy==2.1.9
 paramiko==5.1.0
 Jinja2==3.1.6
 python-multipart==0.0.34
-passlib[bcrypt]==1.9.5
+passlib[bcrypt]==1.9.6
 bcrypt==5.0.0
 psycopg2-binary==2.9.13
 cryptography>=50.0.2
