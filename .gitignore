@@ -17,3 +17,22 @@ venv/
 # OS
 .DS_Store
 Thumbs.db
+
+# Secrets and private keys
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Build and test output
+.pytest_cache/
+.coverage
+
+# Editor, system and log files
+.idea/
+.vscode/
+*.swp
+*.log
