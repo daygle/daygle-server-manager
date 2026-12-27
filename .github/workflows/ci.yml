@@ -21,7 +21,7 @@ jobs:
 
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.15"
 
       - name: Install ruff
         run: pip install ruff==0.16.1
@@ -42,7 +42,7 @@ jobs:
 
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.15"
 
       # Test dependencies on top of the runtime requirements; the suite uses an
       # in-process SQLite database, so no PostgreSQL service is required.
